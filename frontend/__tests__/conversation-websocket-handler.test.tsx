@@ -42,6 +42,7 @@ import { conversationWebSocketTestSetup } from "./helpers/msw-websocket-setup";
 import { useEventStore } from "#/stores/use-event-store";
 import { isV1Event } from "#/types/v1/type-guards";
 import { useSelectedOrganizationStore } from "#/stores/selected-organization-store";
+import { useConversationStore } from "#/stores/conversation-store";
 
 // Mock useUserConversation to return V1 conversation data
 vi.mock("#/hooks/query/use-user-conversation", () => ({
@@ -891,6 +892,126 @@ describe("Conversation WebSocket Handler", () => {
 
   // 7. Message Sending Tests
   describe("Message Sending", () => {
+    it("should queue messages while connecting and flush them in order when WebSocket opens", async () => {
+      const conversationId = "test-conversation-queued-send";
+      const receivedMessages: unknown[] = [];
+      let setConversationUrl: React.Dispatch<
+        React.SetStateAction<string | null>
+      > | null = null;
+
+      useConversationStore.setState({ conversationMode: "code" });
+
+      mswServer.use(
+        wsLink.addEventListener("connection", ({ client, server }) => {
+          server.connect();
+          client.addEventListener("message", (event) => {
+            receivedMessages.push(JSON.parse(event.data as string));
+          });
+        }),
+      );
+
+      let sendMessageFn: typeof useConversationWebSocket extends () => infer R
+        ? R extends { sendMessage: infer S }
+          ? S
+          : null
+        : null = null;
+
+      function TestChild() {
+        const context = useConversationWebSocket();
+
+        React.useEffect(() => {
+          if (context?.sendMessage) {
+            sendMessageFn = context.sendMessage;
+          }
+        }, [context?.sendMessage]);
+
+        return (
+          <div>
+            <div data-testid="connection-state">
+              {context?.connectionState || "NOT_AVAILABLE"}
+            </div>
+          </div>
+        );
+      }
+
+      function TestProvider() {
+        const [currentConversationUrl, updateConversationUrl] = React.useState<
+          string | null
+        >(null);
+
+        React.useEffect(() => {
+          setConversationUrl = updateConversationUrl;
+        }, []);
+
+        return (
+          <ConversationWebSocketProvider
+            conversationId={conversationId}
+            conversationUrl={currentConversationUrl}
+          >
+            <TestChild />
+          </ConversationWebSocketProvider>
+        );
+      }
+
+      const queryClient = new QueryClient({
+        defaultOptions: {
+          queries: { retry: false },
+          mutations: { retry: false },
+        },
+      });
+
+      render(
+        <QueryClientProvider client={queryClient}>
+          <MemoryRouter initialEntries={[`/${conversationId}`]}>
+            <TestProvider />
+          </MemoryRouter>
+        </QueryClientProvider>,
+      );
+
+      await waitFor(() => {
+        expect(sendMessageFn).not.toBeNull();
+        expect(setConversationUrl).not.toBeNull();
+      });
+
+      await act(async () => {
+        const firstResult = await sendMessageFn!({
+          role: "user",
+          content: [{ type: "text", text: "Queued message 1" }],
+        });
+        const secondResult = await sendMessageFn!({
+          role: "user",
+          content: [{ type: "text", text: "Queued message 2" }],
+        });
+
+        expect(firstResult).toEqual({ queued: true });
+        expect(secondResult).toEqual({ queued: true });
+      });
+
+      expect(receivedMessages).toEqual([]);
+
+      await act(async () => {
+        setConversationUrl!(
+          `http://localhost:3000/api/conversations/${conversationId}`,
+        );
+      });
+
+      await waitFor(() => {
+        expect(screen.getByTestId("connection-state")).toHaveTextContent(
+          "OPEN",
+        );
+        expect(receivedMessages.length).toBe(2);
+      });
+
+      expect(receivedMessages[0]).toEqual({
+        role: "user",
+        content: [{ type: "text", text: "Queued message 1" }],
+      });
+      expect(receivedMessages[1]).toEqual({
+        role: "user",
+        content: [{ type: "text", text: "Queued message 2" }],
+      });
+    });
+
     it("should send user actions through WebSocket when connected", async () => {
       // Arrange
       const conversationId = "test-conversation-send";

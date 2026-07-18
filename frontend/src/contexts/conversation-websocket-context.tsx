@@ -47,7 +47,6 @@ import type {
   V1SendMessageRequest,
 } from "#/api/conversation-service/v1-conversation-service.types";
 import EventService from "#/api/event-service/event-service.api";
-import PendingMessageService from "#/api/pending-message-service/pending-message-service.api";
 import { useConversationStore } from "#/stores/conversation-store";
 import { isBudgetOrCreditError, trackError } from "#/utils/error-handler";
 import { useReadConversationFile } from "#/hooks/mutation/use-read-conversation-file";
@@ -135,6 +134,22 @@ export function ConversationWebSocketProvider({
     path: string;
     conversationId: string;
   } | null>(null);
+  const pendingMainMessagesRef = useRef<V1SendMessageRequest[]>([]);
+  const pendingPlanningMessagesRef = useRef<V1SendMessageRequest[]>([]);
+
+  const flushPendingMessages = useCallback(
+    (
+      socket: WebSocket,
+      pendingMessagesRef: React.MutableRefObject<V1SendMessageRequest[]>,
+    ) => {
+      const pendingMessages = pendingMessagesRef.current.splice(0);
+
+      for (const message of pendingMessages) {
+        socket.send(JSON.stringify(message));
+      }
+    },
+    [],
+  );
 
   const isPlanFilePath = (path: string | null): boolean =>
     path?.toUpperCase().endsWith("PLAN.MD") ?? false;
@@ -317,6 +332,7 @@ export function ConversationWebSocketProvider({
     setIsLoadingHistoryPlanning(!!subConversationIds?.length);
     setExpectedEventCountPlanning(null);
     receivedEventCountRefPlanning.current = 0;
+    pendingPlanningMessagesRef.current = [];
     // Reset the tracked event ref when sub-conversations change
     latestPlanningFileEventRef.current = null;
   }, [subConversationIds]);
@@ -333,6 +349,7 @@ export function ConversationWebSocketProvider({
     setIsLoadingHistoryMain(true);
     setExpectedEventCountMain(null);
     receivedEventCountRefMain.current = 0;
+    pendingMainMessagesRef.current = [];
     // Reset the tracked event ref when conversation changes
     latestPlanningFileEventRef.current = null;
   }, [conversationId]);
@@ -746,10 +763,14 @@ export function ConversationWebSocketProvider({
     return {
       queryParams,
       reconnect: { enabled: true },
-      onOpen: async () => {
+      onOpen: async (event) => {
         setMainConnectionState("OPEN");
         hasConnectedRefMain.current = true; // Mark that we've successfully connected
         removeErrorMessage(); // Clear any previous error messages on successful connection
+        const socket = event.currentTarget as WebSocket;
+        if (socket.readyState === WebSocket.OPEN) {
+          flushPendingMessages(socket, pendingMainMessagesRef);
+        }
 
         // Fetch expected event count for history loading detection
         if (conversationId && conversationUrl) {
@@ -789,6 +810,7 @@ export function ConversationWebSocketProvider({
     handleMainMessage,
     setErrorMessage,
     removeErrorMessage,
+    flushPendingMessages,
     sessionApiKey,
     conversationId,
     conversationUrl,
@@ -810,10 +832,14 @@ export function ConversationWebSocketProvider({
     return {
       queryParams,
       reconnect: { enabled: true },
-      onOpen: async () => {
+      onOpen: async (event) => {
         setPlanningConnectionState("OPEN");
         hasConnectedRefPlanning.current = true; // Mark that we've successfully connected
         removeErrorMessage(); // Clear any previous error messages on successful connection
+        const socket = event.currentTarget as WebSocket;
+        if (socket.readyState === WebSocket.OPEN) {
+          flushPendingMessages(socket, pendingPlanningMessagesRef);
+        }
 
         // Fetch expected event count for history loading detection
         if (
@@ -856,6 +882,7 @@ export function ConversationWebSocketProvider({
     handlePlanningMessage,
     setErrorMessage,
     removeErrorMessage,
+    flushPendingMessages,
     sessionApiKey,
     subConversations,
   ]);
@@ -874,38 +901,25 @@ export function ConversationWebSocketProvider({
   );
 
   // V1 send message function via WebSocket
-  // Falls back to REST API queue when WebSocket is not connected
   const sendMessage = useCallback(
     async (message: V1SendMessageRequest): Promise<SendMessageResult> => {
       const currentMode = useConversationStore.getState().conversationMode;
       const currentSocket =
         currentMode === "plan" ? planningAgentSocket : mainSocket;
+      const currentConnectionState =
+        currentMode === "plan" ? planningConnectionState : mainConnectionState;
+      const pendingMessagesRef =
+        currentMode === "plan"
+          ? pendingPlanningMessagesRef
+          : pendingMainMessagesRef;
 
-      if (!currentSocket || currentSocket.readyState !== WebSocket.OPEN) {
-        // WebSocket not connected - queue message via REST API
-        // Message will be delivered automatically when conversation becomes ready
-        if (!conversationId) {
-          const error = new Error("No conversation ID available");
-          setErrorMessage(error.message);
-          throw error;
-        }
-
-        try {
-          await PendingMessageService.queueMessage(conversationId, {
-            role: "user",
-            content: message.content,
-          });
-          // Message queued successfully - it will be delivered when ready
-          // Return queued: true so caller knows not to show optimistic UI
-          return { queued: true };
-        } catch (error) {
-          const errorMessage =
-            error instanceof Error
-              ? error.message
-              : "Failed to queue message for delivery";
-          setErrorMessage(errorMessage);
-          throw error;
-        }
+      if (
+        currentConnectionState !== "OPEN" ||
+        !currentSocket ||
+        currentSocket.readyState !== WebSocket.OPEN
+      ) {
+        pendingMessagesRef.current.push(message);
+        return { queued: true };
       }
 
       try {
@@ -919,7 +933,13 @@ export function ConversationWebSocketProvider({
         throw error;
       }
     },
-    [mainSocket, planningAgentSocket, setErrorMessage, conversationId],
+    [
+      mainSocket,
+      planningAgentSocket,
+      mainConnectionState,
+      planningConnectionState,
+      setErrorMessage,
+    ],
   );
 
   // Track main socket state changes
